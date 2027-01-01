@@ -1,6 +1,7 @@
 import numpy as np
 import tqdm
 import argparse
+import warnings
 from pathlib import Path
 
 # Read IPD and ILD from .npy files
@@ -21,74 +22,73 @@ def read_IPD_ILD_from_npy(npy_path):
     return data[0], data[1]
 
 
-def calculate_mae(matrix_a, matrix_b):
-    """
-    Compute Mean Absolute Error (MAE) between two matrices.
-    Automatically clips the larger matrix (top-left corner) to align with the smaller one.
+def _feature_matrix(matrix, name):
+    a = np.asarray(matrix)
+    if a.ndim != 2 or not a.size or a.dtype.kind not in "biuf":
+        raise ValueError(f"{name} must be a nonempty two-dimensional numeric array")
+    a = a.astype(np.float64, copy=False)
+    if not np.isfinite(a).all():
+        raise ValueError(f"{name} must contain only finite values")
+    return a
 
-    Args:
-        matrix_a : array_like
-            First input 2D array.
-        matrix_b : array_like
-            Second input 2D array.
 
-    Returns:
-        float: MAE value over the aligned area.
-    """
-    a = np.asarray(matrix_a)
-    b = np.asarray(matrix_b)
-    if a.ndim != 2 or b.ndim != 2 or not a.size or not b.size:
-        raise ValueError("MAE requires nonempty two-dimensional feature arrays")
-    if not np.isfinite(a).all() or not np.isfinite(b).all():
-        raise ValueError("MAE features must contain only finite values")
+def calculate_mae(matrix_a, matrix_b, *, allow_truncation=False):
+    a = _feature_matrix(matrix_a, "MAE reference")
+    b = _feature_matrix(matrix_b, "MAE prediction")
+    if a.shape[1] != b.shape[1]:
+        raise ValueError(f"MAE feature dimensions differ: {a.shape} and {b.shape}")
 
     min_rows = min(a.shape[0], b.shape[0])
-    min_cols = min(a.shape[1], b.shape[1])
+    if a.shape[0] != b.shape[0]:
+        if not allow_truncation:
+            raise ValueError(f"MAE frame counts differ: {a.shape[0]} and {b.shape[0]}")
+        warnings.warn(
+            f"MAE uses {min_rows} aligned frames out of {a.shape[0]} reference "
+            f"and {b.shape[0]} prediction frames",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
-    a_trunc = a[:min_rows, :min_cols]
-    b_trunc = b[:min_rows, :min_cols]
+    mae = np.mean(np.abs(a[:min_rows] - b[:min_rows]))
+    if not np.isfinite(mae):
+        raise ValueError("MAE is not finite")
+    return float(mae)
 
-    return np.mean(np.abs(a_trunc - b_trunc))
 
-
-def calculate_mae_time(matrix_a, matrix_b, normalization="mean"):
+def calculate_mae_time(matrix_a, matrix_b, normalization="mean", *, allow_truncation=False):
     """Compute elementwise MAE; legacy reproduces the old extra frame division."""
-    mae_value = calculate_mae(matrix_a, matrix_b)
+    if normalization not in ("mean", "legacy"):
+        raise ValueError(f"Unknown MAE normalization: {normalization}")
+    mae_value = calculate_mae(
+        matrix_a, matrix_b, allow_truncation=allow_truncation or normalization == "legacy"
+    )
     if normalization == "legacy":
         return mae_value / min(np.asarray(matrix_a).shape[0], np.asarray(matrix_b).shape[0])
-    if normalization != "mean":
-        raise ValueError(f"Unknown MAE normalization: {normalization}")
     return mae_value
 
 
-def matrix_cosine_similarity(matrix_a, matrix_b, epsilon=1e-8):
-    """
-    Compute cosine similarity between two matrices (flattened) with phase wrapping support for IPD.
+def matrix_cosine_similarity(matrix_a, matrix_b, epsilon=1e-8, *, phase=False):
+    a = _feature_matrix(matrix_a, "Cosine reference")
+    b = _feature_matrix(matrix_b, "Cosine prediction")
+    if a.shape != b.shape:
+        raise ValueError(f"Cosine feature shapes differ: {a.shape} and {b.shape}")
+    if not np.isfinite(epsilon) or epsilon < 0:
+        raise ValueError("Cosine epsilon must be finite and nonnegative")
+    a, b = a.ravel(), b.ravel()
+    if phase:
+        return float(np.mean(np.cos(np.remainder(a, 2 * np.pi) - np.remainder(b, 2 * np.pi))))
 
-    Args:
-        matrix_a : ndarray - Reference matrix (ground truth)
-        matrix_b : ndarray - Comparison matrix (prediction)
-        epsilon : float - Small constant to prevent division by zero
+    def unit_vector(values):
+        scale = np.max(np.abs(values))
+        if scale == 0:
+            raise ValueError("Cosine similarity is undefined for a zero-norm vector")
+        values = values / scale
+        norm = np.linalg.norm(values)
+        if norm <= epsilon:
+            raise ValueError("Cosine similarity is undefined for a zero-norm vector")
+        return values / norm
 
-    Returns:
-        float - Cosine similarity score (can be in [-1, 1])
-    """
-    min_rows = min(matrix_a.shape[0], matrix_b.shape[0])
-    min_cols = min(matrix_a.shape[1], matrix_b.shape[1])
-    a = matrix_a[:min_rows, :min_cols].flatten()
-    b = matrix_b[:min_rows, :min_cols].flatten()
-
-    # Phase wrapping (for IPD) if any values exceed pi (heuristic detection)
-    if np.any(a > np.pi):
-        a = np.angle(np.exp(1j * a))
-        b = np.angle(np.exp(1j * b))
-
-    a_norm = a / (np.linalg.norm(a) + epsilon)
-    b_norm = b / (np.linalg.norm(b) + epsilon)
-
-    raw_score = np.dot(a_norm, b_norm)
-
-    return raw_score
+    return float(np.clip(np.dot(unit_vector(a), unit_vector(b)), -1.0, 1.0))
 
 
 def frequency_band_similarity(matrix_a, matrix_b, sr=16000, n_fft=512):
@@ -104,10 +104,12 @@ def frequency_band_similarity(matrix_a, matrix_b, sr=16000, n_fft=512):
     Returns:
         float - Weighted average similarity.
     """
-    min_rows = min(matrix_a.shape[0], matrix_b.shape[0])
-    min_cols = min(matrix_a.shape[1], matrix_b.shape[1])
-    a = matrix_a[:min_rows, :min_cols]
-    b = matrix_b[:min_rows, :min_cols]
+    a = _feature_matrix(matrix_a, "Frequency-band reference")
+    b = _feature_matrix(matrix_b, "Frequency-band prediction")
+    if a.shape != b.shape:
+        raise ValueError(f"Frequency-band feature shapes differ: {a.shape} and {b.shape}")
+    if sr <= 0 or n_fft <= 0 or a.shape[1] != n_fft // 2 + 1:
+        raise ValueError("Frequency-band similarity requires matching FFT bins")
 
     # Frequency band definitions (approximate auditory bands)
     freq_bands = [
@@ -123,8 +125,10 @@ def frequency_band_similarity(matrix_a, matrix_b, sr=16000, n_fft=512):
     weights = [0.2, 0.5, 0.3]
     total_score = 0
     for idx, w in zip(bin_indices, weights):
-        a_band = a[:, idx].flatten()
-        b_band = b[:, idx].flatten()
+        if not idx.size:
+            continue
+        a_band = a[:, idx]
+        b_band = b[:, idx]
 
         if np.all(a_band == 0) and np.all(b_band == 0):
             continue
@@ -153,6 +157,7 @@ def main():
     parser.add_argument("--gt-dir", default="./outputs/gt/npy")
     parser.add_argument("--pred-dir", default="./outputs/infer/npy")
     parser.add_argument("--mae-normalization", choices=("mean", "legacy"), default="mean")
+    parser.add_argument("--allow-truncation", action="store_true")
     parser.add_argument("--skip-embeddings", action="store_true", help="Evaluate IPD/ILD only.")
     args = parser.parse_args()
     feature_pairs = paired_files(args.gt_dir, args.pred_dir, "_feature.npy")
@@ -171,8 +176,12 @@ def main():
     for gt_npy_file, pred_npy_file in tqdm.tqdm(feature_pairs, desc='evaluate IPD and ILD'):
         gt_IPD, gt_ILD = read_IPD_ILD_from_npy(gt_npy_file)
         pred_IPD, pred_ILD = read_IPD_ILD_from_npy(pred_npy_file)
-        IPD_mae = calculate_mae_time(gt_IPD, pred_IPD, args.mae_normalization)
-        ILD_mae = calculate_mae_time(gt_ILD, pred_ILD, args.mae_normalization)
+        IPD_mae = calculate_mae_time(
+            gt_IPD, pred_IPD, args.mae_normalization, allow_truncation=args.allow_truncation
+        )
+        ILD_mae = calculate_mae_time(
+            gt_ILD, pred_ILD, args.mae_normalization, allow_truncation=args.allow_truncation
+        )
         IPD_MAE_LIST.append(IPD_mae)
         ILD_MAE_LIST.append(ILD_mae)
 
