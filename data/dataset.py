@@ -226,7 +226,7 @@ class MultichannelDataset(Dataset):
         if padding > 0:
             waveform = F.pad(waveform, (0, padding), 'constant', 0)
         elif padding < 0:
-            waveform = waveform[:, :32000 * 10]
+            raise ValueError(f"BAT evaluation requires audio no longer than 10 seconds: {audio_path}")
 
         label_indices = np.zeros(self.label_num)  # initialize the label
 
@@ -329,7 +329,12 @@ class BinauralEvaDataset(Dataset):
         except Exception as e:
             print(f"Error reading {audio_path}: {e}")
             raise
-        assert waveform.shape[1] == 2, '音频不是两个通道'
+        if waveform.ndim != 2 or waveform.shape[1] != 2 or not waveform.shape[0]:
+            raise ValueError(f"Expected nonempty stereo audio: {audio_path}")
+        if not np.isfinite(waveform).all() or sr <= 0:
+            raise ValueError(f"Invalid audio samples or sample rate: {audio_path}")
+        if waveform.shape[0] > 10 * sr:
+            raise ValueError(f"BAT evaluation requires audio no longer than 10 seconds: {audio_path}")
         waveform = signal.resample_poly(waveform, 32000, sr) if sr != 32000 else waveform   
         waveform = normalize_audio(waveform, -14.0) if self.normalize else waveform
 
@@ -340,7 +345,7 @@ class BinauralEvaDataset(Dataset):
         if padding > 0:
             waveform = F.pad(waveform, (0, padding), 'constant', 0)
         elif padding < 0:
-            waveform = waveform[:, :32000 * 10]
+            raise ValueError(f"BAT evaluation requires audio no longer than 10 seconds: {audio_path}")
         
         # return waveform, metric, audio_path
         return waveform, audio_path

@@ -118,25 +118,31 @@ def frequency_band_similarity(matrix_a, matrix_b, sr=16000, n_fft=512):
         (2000, 20000)  # High
     ]
 
-    freqs = np.linspace(0, sr / 2, n_fft // 2 + 1)
+    freqs = np.fft.rfftfreq(n_fft, d=1 / sr)
     bin_indices = [np.where((freqs >= low) & (freqs < high))[0] for low, high in freq_bands]
 
     # Band weights (emphasize mid/high frequencies)
     weights = [0.2, 0.5, 0.3]
     total_score = 0
+    total_weight = 0
     for idx, w in zip(bin_indices, weights):
         if not idx.size:
             continue
         a_band = a[:, idx]
         b_band = b[:, idx]
 
-        if np.all(a_band == 0) and np.all(b_band == 0):
+        a_silent = not np.any(a_band)
+        b_silent = not np.any(b_band)
+        if a_silent and b_silent:
             continue
 
-        score = matrix_cosine_similarity(a_band, b_band)
+        score = 0.0 if a_silent or b_silent else matrix_cosine_similarity(a_band, b_band)
         total_score += w * score
+        total_weight += w
 
-    return total_score / sum(weights)
+    if not total_weight:
+        raise ValueError("Frequency-band similarity is undefined for two silent inputs")
+    return total_score / total_weight
 
 
 def paired_files(gt_dir, pred_dir, suffix):
