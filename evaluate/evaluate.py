@@ -32,7 +32,7 @@ def _feature_matrix(matrix, name):
     return a
 
 
-def calculate_mae(matrix_a, matrix_b, *, allow_truncation=False):
+def calculate_mae(matrix_a, matrix_b, *, allow_truncation=False, phase=False):
     a = _feature_matrix(matrix_a, "MAE reference")
     b = _feature_matrix(matrix_b, "MAE prediction")
     if a.shape[1] != b.shape[1]:
@@ -49,46 +49,54 @@ def calculate_mae(matrix_a, matrix_b, *, allow_truncation=False):
             stacklevel=2,
         )
 
-    mae = np.mean(np.abs(a[:min_rows] - b[:min_rows]))
+    delta = a[:min_rows] - b[:min_rows]
+    if phase:
+        delta = np.arctan2(np.sin(delta), np.cos(delta))
+    mae = np.mean(np.abs(delta))
     if not np.isfinite(mae):
         raise ValueError("MAE is not finite")
     return float(mae)
 
 
-def calculate_mae_time(matrix_a, matrix_b, normalization="mean", *, allow_truncation=False):
+def calculate_mae_time(matrix_a, matrix_b, normalization="mean", *, allow_truncation=False, phase=False):
     """Compute elementwise MAE; legacy reproduces the old extra frame division."""
     if normalization not in ("mean", "legacy"):
         raise ValueError(f"Unknown MAE normalization: {normalization}")
     mae_value = calculate_mae(
-        matrix_a, matrix_b, allow_truncation=allow_truncation or normalization == "legacy"
+        matrix_a, matrix_b, allow_truncation=allow_truncation or normalization == "legacy", phase=phase
     )
     if normalization == "legacy":
         return mae_value / min(np.asarray(matrix_a).shape[0], np.asarray(matrix_b).shape[0])
     return mae_value
 
 
-def matrix_cosine_similarity(matrix_a, matrix_b, epsilon=1e-8, *, phase=False):
+def segment_cosines(matrix_a, matrix_b, epsilon=1e-8, *, phase=False):
     a = _feature_matrix(matrix_a, "Cosine reference")
     b = _feature_matrix(matrix_b, "Cosine prediction")
     if a.shape != b.shape:
         raise ValueError(f"Cosine feature shapes differ: {a.shape} and {b.shape}")
     if not np.isfinite(epsilon) or epsilon < 0:
         raise ValueError("Cosine epsilon must be finite and nonnegative")
-    a, b = a.ravel(), b.ravel()
+    if a.shape[1] == 1:
+        a, b = a.T, b.T
     if phase:
-        return float(np.mean(np.cos(np.remainder(a, 2 * np.pi) - np.remainder(b, 2 * np.pi))))
+        return np.mean(np.cos(np.remainder(a, 2 * np.pi) - np.remainder(b, 2 * np.pi)), axis=1)
 
     def unit_vector(values):
-        scale = np.max(np.abs(values))
-        if scale == 0:
+        scale = np.max(np.abs(values), axis=1, keepdims=True)
+        if np.any(scale == 0):
             raise ValueError("Cosine similarity is undefined for a zero-norm vector")
         values = values / scale
-        norm = np.linalg.norm(values)
-        if norm <= epsilon:
+        norm = np.linalg.norm(values, axis=1, keepdims=True)
+        if np.any(norm <= epsilon):
             raise ValueError("Cosine similarity is undefined for a zero-norm vector")
         return values / norm
 
-    return float(np.clip(np.dot(unit_vector(a), unit_vector(b)), -1.0, 1.0))
+    return np.clip(np.sum(unit_vector(a) * unit_vector(b), axis=1), -1.0, 1.0)
+
+
+def matrix_cosine_similarity(matrix_a, matrix_b, epsilon=1e-8, *, phase=False):
+    return float(segment_cosines(matrix_a, matrix_b, epsilon, phase=phase).mean())
 
 
 def frequency_band_similarity(matrix_a, matrix_b, sr=16000, n_fft=512):
@@ -136,7 +144,9 @@ def frequency_band_similarity(matrix_a, matrix_b, sr=16000, n_fft=512):
         if a_silent and b_silent:
             continue
 
-        score = 0.0 if a_silent or b_silent else matrix_cosine_similarity(a_band, b_band)
+        score = 0.0 if a_silent or b_silent else matrix_cosine_similarity(
+            a_band.reshape(1, -1), b_band.reshape(1, -1)
+        )
         total_score += w * score
         total_weight += w
 
@@ -171,8 +181,19 @@ def main():
     azi_pairs = [] if args.skip_embeddings else paired_files(args.gt_dir, args.pred_dir, "_azi.npy")
     if not args.skip_embeddings:
         names = {gt.name[:-len("_feature.npy")] for gt, _ in feature_pairs}
+        if {p.name[:-len("_dis.npy")] for p, _ in dis_pairs} != {p.name[:-len("_azi.npy")] for p, _ in azi_pairs}:
+            raise ValueError("Distance and azimuth segments differ")
         for pairs, suffix in ((dis_pairs, "_dis.npy"), (azi_pairs, "_azi.npy")):
-            if {gt.name[:-len(suffix)] for gt, _ in pairs} != names:
+            stems = {gt.name[:-len(suffix)] for gt, _ in pairs}
+            if stems == names:
+                continue
+            segments = {}
+            for stem in stems:
+                number, sep, name = stem.partition(".")
+                if not sep or not number.isdigit() or len(number) != 8:
+                    raise ValueError(f"Invalid segment: {stem}")
+                segments.setdefault(name, []).append(int(number))
+            if segments.keys() != names or any(sorted(v) != list(range(len(v))) for v in segments.values()):
                 raise ValueError(f"{suffix} embeddings must cover the same audio items as IPD/ILD features")
 
     IPD_MAE_LIST = []
@@ -183,7 +204,7 @@ def main():
         gt_IPD, gt_ILD = read_IPD_ILD_from_npy(gt_npy_file)
         pred_IPD, pred_ILD = read_IPD_ILD_from_npy(pred_npy_file)
         IPD_mae = calculate_mae_time(
-            gt_IPD, pred_IPD, args.mae_normalization, allow_truncation=args.allow_truncation
+            gt_IPD, pred_IPD, args.mae_normalization, allow_truncation=args.allow_truncation, phase=True
         )
         ILD_mae = calculate_mae_time(
             gt_ILD, pred_ILD, args.mae_normalization, allow_truncation=args.allow_truncation
@@ -207,14 +228,12 @@ def main():
     for gt_dis_npy_file, pred_dis_npy_file in tqdm.tqdm(dis_pairs, desc='evaluate distance cos'):
         gt_dis_tokens = np.load(gt_dis_npy_file, allow_pickle=False)
         pred_dis_tokens = np.load(pred_dis_npy_file, allow_pickle=False)
-        dis_score = matrix_cosine_similarity(gt_dis_tokens, pred_dis_tokens)
-        dis_scores.append(dis_score)
+        dis_scores.extend(segment_cosines(gt_dis_tokens, pred_dis_tokens))
 
     for gt_azi_npy_file, pred_azi_npy_file in tqdm.tqdm(azi_pairs, desc='evaluate azimuth cos'):
         gt_azi_tokens = np.load(gt_azi_npy_file, allow_pickle=False)
         pred_azi_tokens = np.load(pred_azi_npy_file, allow_pickle=False)
-        azi_score = matrix_cosine_similarity(gt_azi_tokens, pred_azi_tokens)
-        azi_scores.append(azi_score)
+        azi_scores.extend(segment_cosines(gt_azi_tokens, pred_azi_tokens))
 
     dis_cos = np.mean(dis_scores) if dis_scores else float('nan')
     azi_cos = np.mean(azi_scores) if azi_scores else float('nan')

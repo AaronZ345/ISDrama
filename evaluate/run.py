@@ -7,6 +7,24 @@ import shutil
 import sys
 
 
+def audio_items(directory):
+    items = {p.stem: p for p in directory.glob("*.wav") if p.is_file()}
+    return items or {p.parent.name: p for p in directory.glob("*/binaural.wav") if p.is_file()}
+
+
+def check_segments(directory, items):
+    import soundfile as sf
+
+    expected = set()
+    for name, path in items.items():
+        info = sf.info(path)
+        count = (info.frames + info.samplerate - 1) // info.samplerate
+        expected.update(f"{i:08d}.{name}" for i in range(count))
+    for suffix in ("_azi.npy", "_dis.npy"):
+        if {p.name[:-len(suffix)] for p in directory.glob(f"*{suffix}")} != expected:
+            raise ValueError(f"Incomplete {suffix} segments")
+
+
 def main():
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
@@ -20,9 +38,8 @@ def main():
     parser.add_argument("--allow-truncation", action="store_true")
     args = parser.parse_args()
     gt_dir, pred_dir = args.gt_dir.resolve(), args.pred_dir.resolve()
-    gt_names = {path.name for path in gt_dir.glob("*.wav") if path.is_file()}
-    pred_names = {path.name for path in pred_dir.glob("*.wav") if path.is_file()}
-    if not gt_names or gt_names != pred_names:
+    inputs = {"gt": audio_items(gt_dir), "infer": audio_items(pred_dir)}
+    if not inputs["gt"] or inputs["gt"].keys() != inputs["infer"].keys():
         parser.error("Ground-truth and prediction directories must contain the same nonempty set of WAV filenames.")
     if not args.skip_embeddings and not args.checkpoint.is_file():
         parser.error(f"Checkpoint does not exist: {args.checkpoint}")
@@ -48,6 +65,7 @@ def main():
                     "--batch_size", "32", "--num_workers", "4",
                     "--audio_normalize", "--eval",
                 ], cwd=root, check=True)
+                check_segments(output_dir, inputs[kind])
             subprocess.run([
                 sys.executable, str(root / "evaluate/gen_ipd_ild.py"),
                 "--audio-dir", str(audio_dir), "--output-dir", str(output_dir),

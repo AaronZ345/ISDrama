@@ -1,5 +1,3 @@
-import os
-import glob
 import numpy as np
 
 import torch
@@ -24,7 +22,7 @@ def resample_audio(waveform, orig_sr, target_sr=32000):
         waveform = resampler(waveform)
     return waveform
 
-def extract_feature(audio_path, output_dir):
+def extract_feature(audio_path, output_dir, item_name=None):
     waveform, orig_sr = torchaudio.load(audio_path)
     if waveform.ndim != 2 or waveform.shape[0] != 2 or not waveform.shape[1]:
         raise ValueError(f"Expected nonempty stereo audio: {audio_path}")
@@ -64,9 +62,7 @@ def extract_feature(audio_path, output_dir):
     imag_right = imag[1]
 
     # Calculate IPD (Interaural Phase Difference)
-    phase_left = torch.atan2(imag_left, real_left)  # (513, T)
-    phase_right = torch.atan2(imag_right, real_right)
-    IPD = phase_right - phase_left  # (513, T)
+    phase = torch.atan2(imag_right, real_right) - torch.atan2(imag_left, real_left)
     
     # Calculate ILD (Interaural Level Difference)
     mag_left = torch.sqrt(real_left**2 + imag_left**2)  # (513, T)
@@ -75,7 +71,7 @@ def extract_feature(audio_path, output_dir):
     ILD = 20 * torch.log10((mag_right + epsilon) / (mag_left + epsilon))  # (513, T)
 
     # add batch dimension
-    IPD = IPD.squeeze(0)  # (1, 513, T)
+    phase = phase.squeeze(0)
     ILD = ILD.squeeze(0)  # (1, 513, T)
     # print(f"IPD's shape: {IPD.shape}")
     # print(f"ILD's shape: {ILD.shape}")
@@ -83,8 +79,10 @@ def extract_feature(audio_path, output_dir):
     # Apply log-mel filter bank
     melW = logmel_extractor.melW  # (128, 513)
     # print(f'melW shape: {melW.shape}')
-    IPD_mel = torch.matmul(IPD, melW)  # (1, 128, T)
+    IPD_mel = torch.atan2(torch.sin(phase) @ melW, torch.cos(phase) @ melW)
     ILD_mel = torch.matmul(ILD, melW)
+    if not torch.isfinite(IPD_mel).all() or not torch.isfinite(ILD_mel).all():
+        raise ValueError(f"Non-finite features: {audio_path}")
     
     # Turn into mel spectrograms and remove batch dimension
     IPD_mel = IPD_mel.squeeze(0).numpy()  # (T, 128)
@@ -95,7 +93,7 @@ def extract_feature(audio_path, output_dir):
     # Save the features to a .npy file
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    output_path = output_dir / (Path(audio_path).stem + '_feature.npy')
+    output_path = output_dir / ((item_name or Path(audio_path).stem) + '_feature.npy')
     np.save(output_path, np.stack((IPD_mel, ILD_mel)), allow_pickle=False)
     
     return IPD_mel, ILD_mel
@@ -105,10 +103,12 @@ if __name__ == "__main__":
     parser.add_argument('--audio-dir', type=str, required=True, help='Directory containing audio files.')
     parser.add_argument('--output-dir', type=str, default='./features', help='Directory to save extracted features.')
     args = parser.parse_args()
-    audio_dir = args.audio_dir
-    audio_files = sorted(path for path in glob.glob(os.path.join(audio_dir, "*.wav"))
-                         if os.path.isfile(path))
+    audio_dir = Path(args.audio_dir)
+    audio_files = sorted(path for path in audio_dir.glob("*.wav") if path.is_file())
+    nested = not audio_files
+    if nested:
+        audio_files = sorted(path for path in audio_dir.glob("*/binaural.wav") if path.is_file())
     if not audio_files:
         parser.error(f"No WAV files found in {audio_dir}")
     for audio_file in tqdm.tqdm(audio_files,desc='extarcting ipd and ild'):
-        extract_feature(audio_file, args.output_dir)
+        extract_feature(audio_file, args.output_dir, audio_file.parent.name if nested else audio_file.stem)
