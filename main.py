@@ -125,7 +125,7 @@ def get_args_parser():
     
     parser.add_argument('--freqm', help='frequency mask max length', type=int, default=192)
     parser.add_argument('--timem', help='time mask max length', type=int, default=48)
-    parser.add_argument("--dataset", type=str, default="audioset", help="the dataset used", choices=["mrsaudio"])
+    parser.add_argument("--dataset", type=str, default="mrsaudio", help="the dataset used", choices=["mrsaudio"])
     parser.add_argument("--use_soft", type=bool, default=False)
     parser.add_argument('--audio_normalize', action='store_true', help='normalize the audio')
 
@@ -145,7 +145,17 @@ def get_args_parser():
     parser.add_argument('--load_imgnet_pt', action='store_true', default=False, help='when img_pt_ckpt, if load_imgnet_pt, use img_pt_ckpt to initialize audio branch, if not, keep audio branch random')
     return parser
 
+def validate_eval_args(args):
+    if not args.eval:
+        raise ValueError("Only evaluation mode (--eval) is supported")
+    if not args.finetune:
+        raise ValueError("Evaluation requires the published BAT checkpoint (--finetune)")
+    if args.resume:
+        raise ValueError("--resume is not supported for evaluation")
+
+
 def main(args):
+    validate_eval_args(args)
     misc.init_distributed_mode(args)
 
     print('job dir: {}'.format(os.path.dirname(os.path.realpath(__file__))))
@@ -389,6 +399,7 @@ def main(args):
 if __name__ == '__main__':
     args = get_args_parser()
     args = args.parse_args()
+    validate_eval_args(args)
     if args.output_dir:
         Path(args.output_dir).mkdir(parents=True, exist_ok=True)
     main(args)

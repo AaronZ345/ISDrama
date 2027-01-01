@@ -56,6 +56,17 @@ class EvaluationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             frequency_band_similarity(a, a[:, :128])
 
+    def test_sparse_and_silent_frequency_bands(self):
+        a = np.zeros((2, 257))
+        a[:, 1] = 1
+        silent = np.zeros_like(a)
+        self.assertAlmostEqual(frequency_band_similarity(a, a), 1.0)
+        self.assertAlmostEqual(frequency_band_similarity(a, -a), -1.0)
+        self.assertEqual(frequency_band_similarity(a, silent), 0.0)
+        self.assertEqual(frequency_band_similarity(silent, a), 0.0)
+        with self.assertRaises(ValueError):
+            frequency_band_similarity(silent, silent)
+
     def test_evaluation_cli(self):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:

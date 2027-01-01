@@ -26,10 +26,17 @@ def resample_audio(waveform, orig_sr, target_sr=32000):
 
 def extract_feature(audio_path, output_dir):
     waveform, orig_sr = torchaudio.load(audio_path)
+    if waveform.ndim != 2 or waveform.shape[0] != 2 or not waveform.shape[1]:
+        raise ValueError(f"Expected nonempty stereo audio: {audio_path}")
+    if orig_sr <= 0 or not torch.isfinite(waveform).all():
+        raise ValueError(f"Invalid audio samples or sample rate: {audio_path}")
     if orig_sr != 32000:
         waveform = resample_audio(waveform, orig_sr, target_sr=32000)
     sr = 32000
-    assert waveform.shape[0] == 2, "Input audio must be stereo (2 channels)."
+    if waveform.shape[1] <= 512:
+        raise ValueError(f"Audio must contain more than 512 samples at 32 kHz: {audio_path}")
+    if not torch.isfinite(waveform).all():
+        raise ValueError(f"Invalid resampled audio: {audio_path}")
     waveform = waveform.unsqueeze(0)  # (1, 2, samples)
     
     # Step 2: 应用STFT
