@@ -299,6 +299,14 @@ class BinauralEvaDataset(Dataset):
                                if os.path.isfile(os.path.join(audio_path_root, name, 'binaural.wav')))
         if not self.data:
             raise ValueError(f"No audio files found in {audio_path_root}")
+        self.segments = []
+        for name in self.data:
+            info = sf.info(os.path.join(audio_path_root, name))
+            if info.channels != 2 or info.frames <= 0 or info.samplerate <= 0:
+                raise ValueError(f"Expected nonempty stereo audio: {name}")
+            step = info.samplerate if mode == 'eval' else info.frames
+            for start in range(0, info.frames, step):
+                self.segments.append((name, start, step))
 
         self.channel_num = 2 if audio_type == 'binaural' else 9 if audio_type == 'ambisonics' else 1
         
@@ -321,11 +329,11 @@ class BinauralEvaDataset(Dataset):
         Returns:
             tuple: Processed waveform, metric, audio_path.
         """
-        datum = self.data[index]
+        datum, start, length = self.segments[index]
         audio_path = os.path.join(self.audio_path_root, datum)
 
         try:
-            waveform, sr = sf.read(audio_path)
+            waveform, sr = sf.read(audio_path, start=start, frames=length)
         except Exception as e:
             print(f"Error reading {audio_path}: {e}")
             raise
@@ -333,27 +341,26 @@ class BinauralEvaDataset(Dataset):
             raise ValueError(f"Expected nonempty stereo audio: {audio_path}")
         if not np.isfinite(waveform).all() or sr <= 0:
             raise ValueError(f"Invalid audio samples or sample rate: {audio_path}")
-        if waveform.shape[0] > 10 * sr:
-            raise ValueError(f"BAT evaluation requires audio no longer than 10 seconds: {audio_path}")
-        waveform = signal.resample_poly(waveform, 32000, sr) if sr != 32000 else waveform   
-        waveform = normalize_audio(waveform, -14.0) if self.normalize else waveform
-
-        waveform = torch.from_numpy(waveform).transpose(0, 1).float()
-
-        # We pad all audio samples into 10 seconds long
-        padding = 32000 * 10 - waveform.shape[1]
-        if padding > 0:
-            waveform = F.pad(waveform, (0, padding), 'constant', 0)
-        elif padding < 0:
-            raise ValueError(f"BAT evaluation requires audio no longer than 10 seconds: {audio_path}")
-        
-        # return waveform, metric, audio_path
-        return waveform, audio_path
+        if sr != 32000:
+            waveform = signal.resample_poly(waveform, 32000, sr, axis=0)
+        if self.normalize:
+            waveform = normalize_audio(waveform, -14.0)
+        segment = torch.from_numpy(waveform.T).float()
+        if segment.size(1) > 320000:
+            raise ValueError(f"Audio exceeds model input length: {audio_path}")
+        segment = F.pad(segment, (0, 320000 - segment.size(1)))
+        if self.mode != 'eval':
+            return segment, audio_path
+        key = f"{start // length:08d}."
+        if self.nested_layout:
+            key = os.path.join(key + os.path.dirname(datum), os.path.basename(datum))
+        else:
+            key += datum
+        return segment, os.path.join(self.audio_path_root, key)
 
     def __len__(self):
-        return len(self.data)
+        return len(self.segments)
 
     def collate_fn(self, batch):
         waveforms, audio_path = zip(*batch)
-        waveforms = torch.stack(waveforms)
-        return waveforms, audio_path
+        return torch.stack(waveforms), audio_path
