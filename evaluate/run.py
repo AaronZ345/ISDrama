@@ -17,6 +17,7 @@ def main():
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--skip-embeddings", action="store_true", help="Extract and evaluate IPD/ILD only.")
     parser.add_argument("--mae-normalization", choices=("mean", "legacy"), default="mean")
+    parser.add_argument("--allow-truncation", action="store_true")
     args = parser.parse_args()
     gt_dir, pred_dir = args.gt_dir.resolve(), args.pred_dir.resolve()
     gt_names = {path.name for path in gt_dir.glob("*.wav") if path.is_file()}
@@ -59,6 +60,8 @@ def main():
         ]
         if args.skip_embeddings:
             command.append("--skip-embeddings")
+        if args.allow_truncation:
+            command.append("--allow-truncation")
         subprocess.run(command, cwd=root, check=True)
     except BaseException:
         shutil.rmtree(output_root)
